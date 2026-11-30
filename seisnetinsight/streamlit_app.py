@@ -12,15 +12,11 @@ import zipfile
 from typing import Dict, List, Optional, Tuple
 
 import geopandas as gpd
-import numpy as np
 import pandas as pd
 import streamlit as st
-from cmcrameri import cm as cmc
 from cartopy import config as cartopy_config
 from cartopy.io import Downloader
 import cartopy.feature as cfeature
-from PIL import Image
-import matplotlib as mpl
 
 from seisnetinsight.config import (
     GridParameters,
@@ -41,7 +37,9 @@ from seisnetinsight.legacy_maps import (
     render_legacy_contour,
     render_priority_clusters,
 )
-from seisnetinsight.maps import PRIORITY_COLORS, PRIORITY_LEVELS
+from seisnetinsight.kmz import feature_overlay_kmz as _legacy_overlay_kmz
+from seisnetinsight.kmz import priority_overlay_kmz as _priority_overlay_kmz
+from seisnetinsight.maps import PRIORITY_LEVELS
 from seisnetinsight.run_config import grid_settings
 from seisnetinsight.sessions import SessionFiles, SessionState, list_sessions
 from seisnetinsight import workflow
@@ -488,9 +486,6 @@ LEGACY_FEATURE_ALIAS = {
     "composite_index": "composite_index",
 }
 
-OVERLAY_ALPHA = 0.7
-
-
 LEGACY_FEATURE_ORDER = [
     ("subject4_within_4km_weighted", "Primary source-station distance (recency-weighted)"),
     ("subject10_within_10km_weighted", "Secondary source-station distance (recency-weighted)"),
@@ -498,130 +493,6 @@ LEGACY_FEATURE_ORDER = [
     ("context_value", "Context layer"),
     ("composite_index", "Composite index"),
 ]
-
-def _pivot_grid(df: pd.DataFrame, value_col: str) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    if value_col not in df.columns:
-        return None
-    pivot = (
-        df.pivot_table(index="latitude", columns="longitude", values=value_col, aggfunc="mean")
-        .sort_index(axis=0)
-        .sort_index(axis=1)
-    )
-    if pivot.empty:
-        return None
-    return pivot.index.to_numpy(), pivot.columns.to_numpy(), pivot.to_numpy()
-
-
-def _rgba_overlay_png(rgba: np.ndarray) -> Optional[bytes]:
-    if rgba.size == 0:
-        return None
-    rgba_uint8 = np.clip(rgba * 255.0, 0, 255).astype(np.uint8)
-    # Flip vertically so north is up when rendered.
-    rgba_uint8 = rgba_uint8[::-1]
-    buffer = io.BytesIO()
-    try:
-        Image.fromarray(rgba_uint8, mode="RGBA").save(buffer, format="PNG")
-    except Exception:
-        return None
-    buffer.seek(0)
-    return buffer.getvalue()
-
-
-def _ground_overlay_kmz(png_bytes: bytes, name: str, *, north: float, south: float, east: float, west: float) -> Optional[bytes]:
-    if not png_bytes:
-        return None
-    kml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<kml xmlns="http://www.opengis.net/kml/2.2">
-  <Document>
-    <name>{name}</name>
-    <GroundOverlay>
-      <name>{name}</name>
-      <Icon>
-        <href>overlay.png</href>
-      </Icon>
-      <LatLonBox>
-        <north>{north:.6f}</north>
-        <south>{south:.6f}</south>
-        <east>{east:.6f}</east>
-        <west>{west:.6f}</west>
-      </LatLonBox>
-    </GroundOverlay>
-  </Document>
-</kml>
-"""
-    buffer = io.BytesIO()
-    try:
-        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("doc.kml", kml)
-            archive.writestr("overlay.png", png_bytes)
-    except Exception:
-        return None
-    buffer.seek(0)
-    return buffer.getvalue()
-
-
-def _legacy_overlay_kmz(df: pd.DataFrame, feature: str, params: GridParameters) -> Optional[bytes]:
-    grid = _pivot_grid(df, feature)
-    if grid is None:
-        return None
-    lats, lons, values = grid
-    valid = np.isfinite(values)
-    if not valid.any():
-        return None
-    if feature == "composite_index":
-        levels = np.linspace(0.0, 1.0, 11)
-    else:
-        zmin = float(np.nanmin(values))
-        zmax = float(np.nanmax(values))
-        if not np.isfinite(zmin) or not np.isfinite(zmax) or zmax <= zmin:
-            levels = np.linspace(0.0, 1.0, 12)
-        else:
-            levels = np.linspace(zmin, zmax, 12)
-    cmap = cmc.batlowW_r
-    norm = mpl.colors.Normalize(vmin=float(levels[0]), vmax=float(levels[-1]))
-    rgba = cmap(norm(values))
-    rgba[..., 3] = np.where(valid, OVERLAY_ALPHA, 0.0)
-    png_bytes = _rgba_overlay_png(rgba)
-    if png_bytes is None:
-        return None
-    north = float(params.lats[1])
-    south = float(params.lats[0])
-    east = float(params.lons[1])
-    west = float(params.lons[0])
-    return _ground_overlay_kmz(png_bytes, feature, north=north, south=south, east=east, west=west)
-
-
-def _priority_overlay_kmz(df: pd.DataFrame, params: GridParameters) -> Optional[bytes]:
-    if "priority_label" not in df.columns:
-        return None
-    pivot = (
-        df.pivot_table(index="latitude", columns="longitude", values="priority_label", aggfunc="first")
-        .sort_index(axis=0)
-        .sort_index(axis=1)
-    )
-    if pivot.empty:
-        return None
-    labels = pivot.to_numpy(dtype=object)
-    rgba = np.zeros(labels.shape + (4,), dtype=float)
-    for label in np.unique(labels.astype(object)):
-        if label is None or (isinstance(label, float) and np.isnan(label)):
-            continue
-        rgb = PRIORITY_COLORS.get(label, PRIORITY_COLORS[PRIORITY_LEVELS[-1]])
-        mask = labels == label
-        rgba[mask, 0] = rgb[0] / 255.0
-        rgba[mask, 1] = rgb[1] / 255.0
-        rgba[mask, 2] = rgb[2] / 255.0
-        rgba[mask, 3] = OVERLAY_ALPHA
-    png_bytes = _rgba_overlay_png(rgba)
-    if png_bytes is None:
-        return None
-    north = float(params.lats[1])
-    south = float(params.lats[0])
-    east = float(params.lons[1])
-    west = float(params.lons[0])
-    return _ground_overlay_kmz(png_bytes, "priority_overlay", north=north, south=south, east=east, west=west)
-
-
 
 def _default_session_name() -> str:
     return dt.datetime.now(dt.UTC).strftime("session-%Y%m%d-%H%M%S")

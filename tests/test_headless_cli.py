@@ -1,14 +1,21 @@
 """Exercise the documented sample and the machine-readable command contract."""
 
 import hashlib
+from io import BytesIO
 import json
 import shutil
+import sys
 from pathlib import Path
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
+from PIL import Image
 
 from seisnetinsight.cli import main
+from seisnetinsight import workflow
+from seisnetinsight.maps import PRIORITY_COLORS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +31,7 @@ def invoke(capsys, *args, status=0):
     return result
 
 
-def test_sample_validate_run_render(tmp_path, monkeypatch, capsys):
+def test_sample_validate_run_render_and_export_kmz(tmp_path, monkeypatch, capsys):
     from cartopy.io import Downloader
 
     def unexpected_download(*args, **kwargs):
@@ -86,13 +93,47 @@ def test_sample_validate_run_render(tmp_path, monkeypatch, capsys):
     render_manifest = json.loads(Path(redraw["manifest"]).read_text())
     assert render_manifest["source_run"]["sha256"] == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
 
+    def unexpected_work(*args, **kwargs):
+        raise AssertionError("KMZ export should only read the saved grids.")
+
+    for name in ("compute_feature", "compute_composite", "classify", "_render_maps"):
+        monkeypatch.setattr(workflow, name, unexpected_work)
+    monkeypatch.setitem(sys.modules, "streamlit", None)
+    for key in ("map_stations", "boundary"):
+        Path(run["artifacts"][key]).unlink()
+
+    kmz = invoke(capsys, "export-kmz", "--manifest", manifest_path, "--output-dir", tmp_path / "kmz")
+    kmz_manifest = json.loads(Path(kmz["manifest"]).read_text())
+    assert kmz_manifest["kind"] == "kmz"
+    assert kmz_manifest["source_run"] == render_manifest["source_run"]
+    assert kmz_manifest["counts"] == manifest["counts"]
+    assert len(kmz["artifacts"]) == 6 and kmz["command"] == "export-kmz"
+    northwest = priorities.sort_values(["latitude", "longitude"], ascending=[False, True]).iloc[0]
+    for key, path in kmz["artifacts"].items():
+        payload = Path(path).read_bytes()
+        assert hashlib.sha256(payload).hexdigest() == kmz_manifest["artifacts"][key]["sha256"]
+        with ZipFile(BytesIO(payload)) as archive:
+            assert set(archive.namelist()) == {"doc.kml", "overlay.png"}
+            kml = ElementTree.fromstring(archive.read("doc.kml"))
+            namespace = {"k": "http://www.opengis.net/kml/2.2"}
+            assert kml.findtext(".//k:GroundOverlay/k:Icon/k:href", namespaces=namespace) == "overlay.png"
+            for side, value in {"north": 34, "south": 30.5, "east": -100.5, "west": -103}.items():
+                assert float(kml.findtext(f".//k:LatLonBox/k:{side}", namespaces=namespace)) == value
+            with Image.open(BytesIO(archive.read("overlay.png"))) as image:
+                assert image.mode == "RGBA" and image.size == (6, 8)
+                if key == "priority_map":
+                    red, green, blue, alpha = image.getpixel((0, 0))
+                    assert np.allclose([red, green, blue], PRIORITY_COLORS[northwest["priority_label"]], atol=1, rtol=0)
+                    assert alpha == 178
+
     grid_path = Path(run["artifacts"]["feature_composite_grid"])
     with grid_path.open("ab") as grid:
         grid.write(b"\n")
-    rejected = tmp_path / "bad-render"
-    error = invoke(capsys, "render", "--manifest", manifest_path, "--output-dir", rejected, status=2)["error"]
-    assert error["code"] == "invalid_manifest" and "Saved artifact changed" in error["message"]
-    assert not rejected.exists()
+    for command in ("render", "export-kmz"):
+        rejected = tmp_path / f"bad-{command}"
+        error = invoke(capsys, command, "--manifest", manifest_path, "--output-dir", rejected, status=2)["error"]
+        assert error["code"] == "invalid_manifest" and "Saved artifact changed" in error["message"]
+        assert not rejected.exists()
 
 
 def test_window_balltree_and_actionable_validation(tmp_path, capsys):

@@ -159,7 +159,7 @@ def _runtime() -> dict:
         "source_sha256": _fingerprint(json.dumps(source_catalog, sort_keys=True).encode())["sha256"],
         "python": platform.python_version(),
         "dependencies": {name: metadata.version(name) for name in (
-            "numpy", "pandas", "scikit-learn", "pyproj", "matplotlib", "cartopy", "cmcrameri",
+            "numpy", "pandas", "scikit-learn", "pyproj", "matplotlib", "cartopy", "cmcrameri", "Pillow",
         )},
     }
 
@@ -323,14 +323,14 @@ def run(config_path: Path, output_dir: Path, *, progress=None) -> dict:
         return _write_analysis(stage, output_dir, prepared, composite, classification, progress)
 
 
-def render(manifest_path: Path, output_dir: Path, *, progress=None) -> dict:
-    """Render the saved grids and overlays from an existing analysis manifest."""
+def _read_saved_analysis(manifest_path: Path, *, include_map_overlays=False):
+    """Read the verified grids and, when needed, the static map decorations."""
     manifest_path = manifest_path.resolve()
     try:
         raw = manifest_path.read_bytes()
         source = json.loads(raw)
         if source["schema_version"] != 1 or source["kind"] != "analysis":
-            raise ValueError("Expected a schema version 1 analysis manifest from the run command.")
+            raise ValueError("Expected a schema version 1 manifest from a completed analysis.")
         settings = source["config"]
         artifacts = source["artifacts"]
 
@@ -346,17 +346,57 @@ def render(manifest_path: Path, output_dir: Path, *, progress=None) -> dict:
                 raise ValueError(f"Saved artifact changed: {expected_name}.")
             return content
 
-        composite, priority, stations = (
+        composite, priority = (
             pd.read_csv(io.BytesIO(checked_artifact(key, name)), float_precision="round_trip")
-            for key, name in (("feature_composite_grid", GRID_FILE), ("priority_grid", PRIORITY_FILE), ("map_stations", STATION_FILE))
+            for key, name in (("feature_composite_grid", GRID_FILE), ("priority_grid", PRIORITY_FILE))
         )
-        boundary = checked_artifact("boundary", BOUNDARY_FILE) if "boundary" in artifacts else None
+        overlays = {}
+        if include_map_overlays:
+            overlays["stations"] = pd.read_csv(
+                io.BytesIO(checked_artifact("map_stations", STATION_FILE)), float_precision="round_trip",
+            )
+            overlays["boundary"] = checked_artifact("boundary", BOUNDARY_FILE) if "boundary" in artifacts else None
         details = {
             "source_run": {"path": str(manifest_path), **_fingerprint(raw)},
             "config": settings, "counts": source["counts"], "warnings": source["warnings"],
         }
+        return details, composite, priority, overlays
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise WorkflowError("invalid_manifest", f"Cannot render {manifest_path}: {exc}") from exc
+        raise WorkflowError("invalid_manifest", f"Cannot read analysis at {manifest_path}: {exc}") from exc
+
+
+def render(manifest_path: Path, output_dir: Path, *, progress=None) -> dict:
+    """Render the saved grids and overlays from an existing analysis manifest."""
+    details, composite, priority, overlays = _read_saved_analysis(manifest_path, include_map_overlays=True)
     with _destination(output_dir) as stage:
-        maps = _render_maps(stage, composite, priority, stations, boundary, settings, progress)
+        maps = _render_maps(stage, composite, priority, settings=details["config"], progress=progress, **overlays)
         return _finish(stage, output_dir, "render", details, maps)
+
+
+def export_kmz(manifest_path: Path, output_dir: Path, *, progress=None) -> dict:
+    """Export Google Earth ground overlays from the two verified saved grids."""
+    from .kmz import feature_overlay_kmz, priority_overlay_kmz
+
+    details, composite, priority, _ = _read_saved_analysis(manifest_path)
+    settings = details["config"]
+    params = grid_parameters(settings["grid"])
+    with _destination(output_dir) as stage:
+        if progress:
+            progress(0, "Exporting KMZ overlays")
+        artifacts = {}
+        for feature, filename in FEATURE_MAPS.items():
+            if feature == "context_value" and "context" not in settings["inputs"]:
+                continue
+            payload = feature_overlay_kmz(composite, feature, params)
+            if payload is None:
+                raise WorkflowError("invalid_manifest", f"The saved feature grid has no values for {feature}.")
+            path = (stage / filename).with_suffix(".kmz")
+            path.write_bytes(payload)
+            artifacts[feature] = _artifact(path)
+        payload = priority_overlay_kmz(priority, params)
+        if payload is None:
+            raise WorkflowError("invalid_manifest", "The saved priority grid has no priority labels.")
+        path = stage / "priority_regions.kmz"
+        path.write_bytes(payload)
+        artifacts["priority_map"] = _artifact(path)
+        return _finish(stage, output_dir, "kmz", details, artifacts)

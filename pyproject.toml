@@ -19,6 +19,7 @@ dependencies = [
     "streamlit>=1.31",
     "geopandas>=0.14",
     "matplotlib>=3.7",
+    "Pillow>=9",
     "pyarrow>=12",
     "shapely>=2.0",
     "cartopy>=0.22",

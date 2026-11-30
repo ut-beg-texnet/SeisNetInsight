@@ -91,17 +91,18 @@ def main(argv=None) -> int:
     """Run a headless command with one JSON response on stdout in JSON mode."""
     argv = list(sys.argv[1:] if argv is None else argv)
     json_mode = "--json" in argv
-    parser = _Parser(prog="seisnetinsight", description="Validate, run, or render a seismic monitoring analysis.")
+    parser = _Parser(prog="seisnetinsight", description="Validate, run, render, or export a seismic monitoring analysis.")
     parser.add_argument("--json", action="store_true", help="Write one JSON result to stdout.")
     commands = parser.add_subparsers(dest="command", required=True)
     for name, description in (
         ("validate", "Check configuration and local inputs."),
         ("run", "Compute grids and save maps and a run manifest."),
         ("render", "Redraw maps from a previous run manifest."),
+        ("export-kmz", "Export Google Earth overlays from saved grids."),
     ):
         command = commands.add_parser(name, help=description)
         command.add_argument("--json", action="store_true", help="Write one JSON result to stdout.")
-        if name == "render":
+        if name in {"render", "export-kmz"}:
             command.add_argument("--manifest", required=True, type=Path)
         else:
             command.add_argument("--config", required=True, type=Path)
@@ -139,6 +140,8 @@ def main(argv=None) -> int:
     try:
         if args.command == "validate":
             result = workflow.validate(args.config)
+        elif args.command == "export-kmz":
+            result = workflow.export_kmz(args.manifest, args.output_dir, progress=progress)
         else:
             _ensure_runtime_dirs()
             import matplotlib
