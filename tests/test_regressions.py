@@ -68,7 +68,7 @@ def test_balltree_ordering_and_session_roundtrip(tmp_path, monkeypatch):
 
 
 def test_palette_and_rendering_compatibility(monkeypatch):
-    from seisnetinsight import legacy_maps, streamlit_app
+    from seisnetinsight import kmz, legacy_maps
     monkeypatch.setattr(legacy_maps, '_us_county_records', lambda: ())
     params = GridParameters(lats=(31, 32), lons=(-102, -101))
     frame = pd.DataFrame({'latitude':[31,31,32,32], 'longitude':[-102,-101,-102,-101], 'composite_index':[0,.2,.7,1], 'priority_label':['Low','Medium','High','Very High']})
@@ -85,7 +85,7 @@ def test_palette_and_rendering_compatibility(monkeypatch):
     def capture(rgba):
         captured['rgba'] = rgba
         return b'png'
-    monkeypatch.setattr(streamlit_app, '_rgba_overlay_png', capture)
+    monkeypatch.setattr(kmz, '_rgba_overlay_png', capture)
     assert _legacy_overlay_kmz(frame, 'composite_index', params)
     assert np.allclose(captured['rgba'][0,0,:3], cmc.batlowW_r(0.)[:3])
 
